@@ -67,6 +67,30 @@ fn extract_host_label(url: &str) -> String {
     }
 }
 
+/// The close button's size on the icon tiles of the collapsed sidebar.
+pub(super) const COLLAPSED_CLOSE_SIZE: f32 = 16.0;
+
+/// Puts a close button in the top right corner of a collapsed sidebar's icon tile, `overhang` px past its edges. Its
+/// solid disc keeps it readable where it meets the favicon.
+///
+/// Parts of the disc lie outside the tile's rounded shape, and there the tile is no longer hovered. So the disc keeps its
+/// own hover in `hovered`, and the tile must show the button while either is hovered.
+pub(super) fn collapsed_close_badge(
+    theme: &ResolvedTheme,
+    overhang: f32,
+    mut hovered: State<bool>,
+    button: Element,
+) -> Element {
+    rect()
+        .on_pointer_over(move |_| hovered.set_if_modified(true))
+        .on_pointer_out(move |_| hovered.set_if_modified(false))
+        .position(Position::new_absolute().top(-overhang).right(-overhang))
+        .corner_radius(CornerRadius::new_all(999.0))
+        .background(theme.color(ThemeRole::SurfaceRaised))
+        .child(button)
+        .into_element()
+}
+
 /// Vertical tab row in Zen's sidebar style with favicon, title, inline renamer, audio/mute toggle, loading indicator,
 /// morphing pinned reset/close button, URL-drift reset button, multi-select, tooltips, context menu, and drag-reorder.
 #[derive(Clone, PartialEq)]
@@ -661,8 +685,71 @@ impl Component for VerticalTabRow {
         let mut fb_enter = feedback.on_pointer_over();
         let mut fb_leave = feedback.on_pointer_out();
 
+        // TAB-02: Close button is shown ONLY on hover (or when multi-selected & active), never permanently on active tab.
+        // On the collapsed sidebar's small tiles it is there on hover alone, and makes way for a drag and for jump hints.
+        let show_close = if self.collapsed {
+            !is_renaming && !drag_active && explorer_hint_badge.is_none() && (is_hovered || close_hovered())
+        } else {
+            !is_renaming && (is_hovered || (is_multi_selected && self.active))
+        };
+        if self.collapsed && !show_close && *close_hovered.peek() {
+            // The button went away under the pointer, so it never sees its own pointer-out.
+            close_hovered.set(false);
+        }
+        let close_size = if self.collapsed { COLLAPSED_CLOSE_SIZE } else { 20.0 };
+
+        // PIN-01: Pinned tabs show Zen's morphing `—` <-> `×` reset/unload button; normal tabs show `×` close.
+        let close_core = core.clone();
+        let close_button: Option<Element> = show_close.then(|| {
+            if tab_kind == TabKind::Pinned {
+                let show_cross = is_unloaded || pinned_close_behavior == PinnedTabCloseBehavior::Close;
+                PinnedResetCloseButton {
+                    tab_id,
+                    show_cross,
+                    size: close_size,
+                    key: DiffKey::from(&("pin-reset", tab_id.0)),
+                }
+                .into_element()
+            } else {
+                rect()
+                    .a11y_role(AccessibilityRole::Button)
+                    .a11y_alt("Close Tab")
+                    .width(Size::px(close_size))
+                    .height(Size::px(close_size))
+                    .corner_radius(CornerRadius::new_all(999.0))
+                    .background(if close_hovered() {
+                        palette.surface_pill
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .center()
+                    .cursor(CursorIcon::Pointer)
+                    .on_pointer_over(move |_| close_hovered.set_if_modified(true))
+                    .on_pointer_out(move |_| close_hovered.set_if_modified(false))
+                    .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
+                    .on_press(move |e: Event<PressEventData>| {
+                        e.stop_propagation();
+                        if sidebar_state.is_some_and(|state| state.close_selection_with(tab_id, &close_core)) {
+                            return;
+                        }
+                        let force = close_core.model().peek().tab(tab_id).is_some_and(|t| t.closing);
+                        close_core.invoke_or_log(Command::TabClose {
+                            tab_id: Some(tab_id),
+                            force,
+                        });
+                    })
+                    .child(Icon::new("close").size(IconSize::Small).role(if close_hovered() {
+                        ThemeRole::Text
+                    } else {
+                        ThemeRole::TextMuted
+                    }))
+                    .into_element()
+            }
+        });
+
         if self.collapsed {
-            let audio_dot = (self.tab.is_audible || self.tab.is_muted).then(|| {
+            // The close button takes the corner of the audio dot while it is there.
+            let audio_dot = (!show_close && (self.tab.is_audible || self.tab.is_muted)).then(|| {
                 rect()
                     .position(Position::new_absolute().top(3.0).right(3.0))
                     .width(Size::px(7.0))
@@ -757,6 +844,7 @@ impl Component for VerticalTabRow {
                 .child(favicon_tile)
                 .maybe_child(sharing_dot)
                 .maybe_child(audio_dot)
+                .maybe_child(close_button.map(|button| collapsed_close_badge(&theme, 0.0, close_hovered, button)))
                 .maybe_child(explorer_hint_badge);
             let styled_tile = match selected_shadow {
                 Some(shadow) => tile.shadow(shadow),
@@ -805,9 +893,6 @@ impl Component for VerticalTabRow {
             });
 
         let show_audio = !is_renaming && (self.tab.is_audible || self.tab.is_muted);
-        // TAB-02: Close button is shown ONLY on hover (or when multi-selected & active), never permanently on active tab.
-        let show_close = !is_renaming && (is_hovered || (is_multi_selected && self.active));
-
         let mute_core = core.clone();
         let audio_button = show_audio.then(|| {
             let icon = if self.tab.is_muted { "sound-off" } else { "sound" };
@@ -843,54 +928,6 @@ impl Component for VerticalTabRow {
                         })
                         .active(!self.tab.is_muted),
                 )
-        });
-
-        // PIN-01: Pinned tabs show Zen's morphing `—` <-> `×` reset/unload button; normal tabs show `×` close.
-        let close_core = core.clone();
-        let close_button: Option<Element> = show_close.then(|| {
-            if tab_kind == TabKind::Pinned {
-                let show_cross = is_unloaded || pinned_close_behavior == PinnedTabCloseBehavior::Close;
-                PinnedResetCloseButton {
-                    tab_id,
-                    show_cross,
-                    key: DiffKey::from(&("pin-reset", tab_id.0)),
-                }
-                .into_element()
-            } else {
-                rect()
-                    .a11y_role(AccessibilityRole::Button)
-                    .a11y_alt("Close Tab")
-                    .width(Size::px(20.0))
-                    .height(Size::px(20.0))
-                    .corner_radius(CornerRadius::new_all(999.0))
-                    .background(if close_hovered() {
-                        palette.surface_pill
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .center()
-                    .cursor(CursorIcon::Pointer)
-                    .on_pointer_over(move |_| close_hovered.set_if_modified(true))
-                    .on_pointer_out(move |_| close_hovered.set_if_modified(false))
-                    .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
-                    .on_press(move |e: Event<PressEventData>| {
-                        e.stop_propagation();
-                        if sidebar_state.is_some_and(|state| state.close_selection_with(tab_id, &close_core)) {
-                            return;
-                        }
-                        let force = close_core.model().peek().tab(tab_id).is_some_and(|t| t.closing);
-                        close_core.invoke_or_log(Command::TabClose {
-                            tab_id: Some(tab_id),
-                            force,
-                        });
-                    })
-                    .child(Icon::new("close").size(IconSize::Small).role(if close_hovered() {
-                        ThemeRole::Text
-                    } else {
-                        ThemeRole::TextMuted
-                    }))
-                    .into_element()
-            }
         });
 
         // The Glance's tab inside its parent's row: a 24px tile with its 14px favicon, 4px after the title
@@ -1124,6 +1161,7 @@ impl Component for VerticalTabRow {
 struct PinnedResetCloseButton {
     tab_id: TabId,
     show_cross: bool,
+    size: f32,
     key: DiffKey,
 }
 
@@ -1153,7 +1191,8 @@ impl Component for PinnedResetCloseButton {
 
         let t = morph.get().value().clamp(0.0, 1.0);
         let angle_deg = 45.0 * t;
-        let line_len = 12.0 + 3.0 * t;
+        let size = self.size;
+        let line_len = (12.0 + 3.0 * t) * size / 20.0;
         let stroke_color = if hovered() { palette.text } else { palette.text_muted };
         let tab_id = self.tab_id;
         let alt = if self.show_cross {
@@ -1165,8 +1204,8 @@ impl Component for PinnedResetCloseButton {
         rect()
             .a11y_role(AccessibilityRole::Button)
             .a11y_alt(alt)
-            .width(Size::px(20.0))
-            .height(Size::px(20.0))
+            .width(Size::px(size))
+            .height(Size::px(size))
             .corner_radius(CornerRadius::new_all(999.0))
             .background(if hovered() {
                 palette.surface_pill

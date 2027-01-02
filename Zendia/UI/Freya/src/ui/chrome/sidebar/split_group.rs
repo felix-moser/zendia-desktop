@@ -11,7 +11,9 @@ use crate::ui::chrome::menus::{open_tab_context_menu, open_tab_context_menu_for_
 use crate::ui::chrome::sidebar::favicon::{TabFavicon, tab_glyph};
 use crate::ui::chrome::sidebar::row_places::try_use_row_places;
 use crate::ui::chrome::sidebar::state::{SidebarDragState, try_use_sidebar_state};
-use crate::ui::chrome::sidebar::tab_row::{selected_tab_background, selected_tab_border};
+use crate::ui::chrome::sidebar::tab_row::{
+    COLLAPSED_CLOSE_SIZE, collapsed_close_badge, selected_tab_background, selected_tab_border,
+};
 use crate::ui::core_view::use_core;
 use crate::ui::kit::{Icon, IconSize, use_interactive_feedback};
 use crate::ui::theme::{ThemeRole, use_theme};
@@ -64,6 +66,29 @@ impl Component for SplitGroupRow {
         } else {
             Color::from_argb(26, 0, 0, 0)
         };
+        let base_bg = if group_active {
+            palette.tab_selected_bg
+        } else {
+            palette.tab_hover_bg
+        };
+        let focus_target = FocusTarget::SplitGroup(self.group.id);
+        let (bg, border, hint_badge) = {
+            let model = core.read_slices(crate::ui::core_view::SliceMask::VIM);
+            let base_border = Border::new().width(0.0).fill(Color::TRANSPARENT);
+            (
+                apply_explorer_background(base_bg, &model, &focus_target, &theme),
+                apply_explorer_border(base_border, &model, &focus_target, &theme),
+                hint_badge_for_row(&model, &focus_target, ROW_HEIGHT, &theme),
+            )
+        };
+
+        // Side by side, more than two chips have no room for a close button. Stacked ones do, but the row's jump hint lies
+        // over them.
+        let allow_close_btn = if self.collapsed {
+            hint_badge.is_none()
+        } else {
+            self.tabs.len() <= 2
+        };
         let row_radius = if self.collapsed && self.floating { 18.0 } else { 8.0 };
         let mut chips: Vec<Element> = Vec::with_capacity(self.tabs.len() * 2);
         for (idx, tab) in self.tabs.iter().enumerate() {
@@ -93,28 +118,12 @@ impl Component for SplitGroupRow {
                     active: this_active,
                     group_active,
                     collapsed: self.collapsed,
-                    allow_close_btn: self.tabs.len() <= 2,
+                    allow_close_btn,
                     corners: chip_corners(idx, self.tabs.len(), row_radius, self.collapsed),
                 }
                 .into_element(),
             );
         }
-
-        let base_bg = if group_active {
-            palette.tab_selected_bg
-        } else {
-            palette.tab_hover_bg
-        };
-        let focus_target = FocusTarget::SplitGroup(self.group.id);
-        let (bg, border, hint_badge) = {
-            let model = core.read_slices(crate::ui::core_view::SliceMask::VIM);
-            let base_border = Border::new().width(0.0).fill(Color::TRANSPARENT);
-            (
-                apply_explorer_background(base_bg, &model, &focus_target, &theme),
-                apply_explorer_border(base_border, &model, &focus_target, &theme),
-                hint_badge_for_row(&model, &focus_target, ROW_HEIGHT, &theme),
-            )
-        };
 
         let row = rect()
             .padding(Gaps::new_all(ROW_PADDING))
@@ -299,12 +308,27 @@ impl Component for SplitGroupChip {
         let menu_core = core.clone();
         let close_core = core.clone();
 
-        let show_close = !self.collapsed && self.allow_close_btn && feedback.is_hovered();
+        let show_close = if self.collapsed {
+            let drag_active =
+                sidebar_state.is_some_and(|state| state.drag_state.read().as_ref().is_some_and(|d| !d.is_preview));
+            self.allow_close_btn && !drag_active && (feedback.is_hovered() || close_hovered())
+        } else {
+            self.allow_close_btn && feedback.is_hovered()
+        };
+        if !show_close && *close_hovered.peek() {
+            // The button went away under the pointer, so it never sees its own pointer-out.
+            close_hovered.set(false);
+        }
+        let (close_size, close_radius) = if self.collapsed {
+            (COLLAPSED_CLOSE_SIZE, 999.0)
+        } else {
+            (18.0, 4.0)
+        };
         let close_btn = show_close.then(|| {
             rect()
-                .width(Size::px(18.0))
-                .height(Size::px(18.0))
-                .corner_radius(CornerRadius::new_all(4.0))
+                .width(Size::px(close_size))
+                .height(Size::px(close_size))
+                .corner_radius(CornerRadius::new_all(close_radius))
                 .background(if *close_hovered.read() {
                     theme.rgba(ThemeRole::Text).with_alpha(0.14).to_color()
                 } else {
@@ -332,7 +356,6 @@ impl Component for SplitGroupChip {
 
         let chip = rect()
             .height(Size::fill())
-            .padding(Gaps::new(0.0, 6.0, 0.0, 6.0))
             .corner_radius(self.corners)
             .background(bg)
             .border(border)
@@ -342,7 +365,6 @@ impl Component for SplitGroupChip {
             .content(Content::Flex)
             .cross_align(Alignment::center())
             .spacing(5.0)
-            .overflow(Overflow::Clip)
             .a11y_role(AccessibilityRole::Tab)
             .a11y_alt(self.tab.display_title())
             .a11y_focusable(true)
@@ -402,8 +424,13 @@ impl Component for SplitGroupChip {
             chip.width(Size::px(32.0))
                 .height(Size::px(28.0))
                 .main_align(Alignment::center())
+                .maybe_child(
+                    close_btn.map(|button| collapsed_close_badge(&theme, 3.0, close_hovered, button.into_element())),
+                )
         } else {
             chip.width(Size::flex(1.0))
+                .padding(Gaps::new(0.0, 6.0, 0.0, 6.0))
+                .overflow(Overflow::Clip)
                 .child(
                     label()
                         .text(self.tab.display_title())
