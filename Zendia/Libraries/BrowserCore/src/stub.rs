@@ -282,6 +282,10 @@ struct StubState {
     /// Persistent local Sync GUIDs, change counters, and tombstones (`<profile>/sync-ids.json`).
     sync_ids: crate::sync::SyncIdIndex,
     sync_ids_path: Option<std::path::PathBuf>,
+    /// Whether `sync_ids` has changes that are not on disk yet, shared with the thread that saves them.
+    sync_ids_disk: Arc<sync::SyncIdsDisk>,
+    /// Whether `SyncServer` has reported the account state at least once, so `model.sync.status` can be trusted.
+    sync_status_known: bool,
     /// Optional `(config_root, data_root)` override for profile registry commands (used by isolated tests).
     profile_registry_roots: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// Whether some window of this browser came to the front before.
@@ -532,6 +536,8 @@ impl StubBackend {
                 closed_kind_stack: Vec::new(),
                 sync_ids: crate::sync::SyncIdIndex::default(),
                 sync_ids_path: None,
+                sync_ids_disk: Arc::default(),
+                sync_status_known: false,
                 profile_registry_roots: None,
                 was_window_used: false,
                 has_its_spaces: false,
@@ -760,8 +766,7 @@ impl StubBackend {
                 return;
             }
             state.model.history = store.entries();
-            state.sync_ids.mark_history_changed(url);
-            Self::save_sync_ids_locked(&state);
+            Self::mark_history_visit_locked(&mut state, url);
             state.model.history.clone()
         };
         self.bus.publish(Event::HistoryChanged { history });
@@ -783,8 +788,7 @@ impl StubBackend {
                 return;
             }
             state.model.history = store.entries();
-            state.sync_ids.mark_history_changed(url);
-            Self::save_sync_ids_locked(&state);
+            Self::mark_history_visit_locked(&mut state, url);
             state.model.history.clone()
         };
         self.bus.publish(Event::HistoryChanged { history });

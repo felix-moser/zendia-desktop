@@ -293,7 +293,12 @@ pub struct BrowserRuntime {
     bookmarks_push_seq: AtomicU64,
     dl_save_seq: Arc<AtomicU64>,
     yank_save_seq: Arc<AtomicU64>,
+    /// A save of `sync-ids.json` is waiting for [`SYNC_IDS_SAVE_DELAY`].
+    sync_ids_save_pending: Arc<AtomicBool>,
 }
+
+/// How long history changes wait before `sync-ids.json` is saved: at most one save this often while browsing.
+const SYNC_IDS_SAVE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 static RUNTIME: OnceLock<Arc<BrowserRuntime>> = OnceLock::new();
 
@@ -809,6 +814,11 @@ impl BrowserRuntime {
                         deferred_stub.attach_autofill(autofill_path, form_history_path);
                     }
                     deferred_stub.attach_sync_ids(sync_ids_path);
+                    // A profile that never had an account has no account file; one that signed out keeps it.
+                    let has_sync_account = deferred_sync.has_saved_account();
+                    if !has_sync_account {
+                        deferred_stub.note_no_sync_account();
+                    }
                     deferred_stub.attach_logins(logins_path, deferred_secrets);
                     crate::hub_adapter::push::start_push_service(push_path);
                     deferred_adapter.start_notification_backend();
@@ -844,9 +854,7 @@ impl BrowserRuntime {
                         eprintln!("zendia: TorrentServer failed to start: {err}");
                     }
 
-                    if deferred_sync.has_saved_account()
-                        && let Err(err) = deferred_sync.ensure_started()
-                    {
+                    if has_sync_account && let Err(err) = deferred_sync.ensure_started() {
                         eprintln!("zendia: SyncServer failed to start: {err}");
                     }
 
@@ -887,6 +895,7 @@ impl BrowserRuntime {
             bookmarks_push_seq: AtomicU64::new(0),
             dl_save_seq: Arc::new(AtomicU64::new(0)),
             yank_save_seq: Arc::new(AtomicU64::new(0)),
+            sync_ids_save_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1267,6 +1276,29 @@ impl BrowserRuntime {
                     &path,
                     &core.downloads_store_record(),
                 );
+            }
+        });
+    }
+
+    /// Saves the Sync change counters of visits a few seconds later, on a thread of its own: the file lists every page in
+    /// the history, and the window must not wait for it to be written.
+    fn schedule_sync_ids_save(&self) {
+        if !self.core.sync_ids_unsaved() || self.sync_ids_save_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let pending = Arc::clone(&self.sync_ids_save_pending);
+        let core = Arc::clone(&self.core);
+        spawn_global(async move {
+            timer(SYNC_IDS_SAVE_DELAY).await;
+            pending.store(false, Ordering::SeqCst);
+            if !core.sync_ids_unsaved() {
+                return;
+            }
+            let spawned = std::thread::Builder::new()
+                .name("zendia-sync-ids".to_string())
+                .spawn(move || core.flush_sync_ids());
+            if let Err(error) = spawned {
+                eprintln!("zendia: could not start saving sync-ids.json: {error}");
             }
         });
     }
@@ -2094,6 +2126,9 @@ impl BrowserRuntime {
                         let _ = zendia_browser_core::yank_webchat_actions::save_yank_ring_to(&path, &ring);
                     }
                 });
+            }
+            CoreEvent::HistoryChanged { .. } => {
+                self.schedule_sync_ids_save();
             }
             CoreEvent::VimModeChanged { .. } | CoreEvent::StatuslineSettingsChanged { .. } => {
                 self.save_vim_cfg();
@@ -4158,6 +4193,8 @@ impl BrowserRuntime {
         self.download_adapter.shutdown();
         self.agent_adapter.shutdown();
         self.ext_adapter.shutdown();
+        // After the services that change Sync data, and after a save already started: it waits for that one.
+        self.core.flush_sync_ids();
         frames::clear_all_view_frames();
     }
 }

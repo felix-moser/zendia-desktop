@@ -31,7 +31,19 @@ use crate::sync::{
 use crate::sync_source::SyncSource;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// What `sync-ids.json` on disk holds compared with [`SyncIdIndex`] in memory, shared between the state and the thread
+/// that saves visits later ([`StubBackend::flush_sync_ids`]).
+#[derive(Default)]
+pub(super) struct SyncIdsDisk {
+    /// The index has changes that no save has written yet. Changed only under the state lock.
+    dirty: AtomicBool,
+    /// Held from the moment a save reads the index until its write is done, so one save runs at a time and a newer
+    /// copy is never overtaken by an older one. Taken after the state lock, never before it.
+    writing: Mutex<()>,
+}
 
 impl StubBackend {
     /// Attaches the sandboxed `zendia-sync-server` adapter.
@@ -44,16 +56,84 @@ impl StubBackend {
     }
 
     /// Loads or initializes `<profile>/sync-ids.json` for persistent Sync GUIDs, change counters, and tombstones.
+    ///
+    /// Visits counted before the file was loaded are kept: history can be attached first, and a page may already be
+    /// loading by then.
     pub fn attach_sync_ids(&self, path: Option<PathBuf>) {
-        let index = path.as_deref().map(SyncIdIndex::load).unwrap_or_default();
+        let mut index = path.as_deref().map(SyncIdIndex::load).unwrap_or_default();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counted_early = false;
+        for (url, guid) in &state.sync_ids.history_guids {
+            if let Some(&count) = state.sync_ids.history_changes.get(guid) {
+                for _ in 0..count {
+                    index.mark_history_changed(url);
+                }
+                counted_early = true;
+            }
+        }
         state.sync_ids_path = path;
         state.sync_ids = index;
+        if counted_early && state.sync_ids_path.is_some() {
+            state.sync_ids_disk.dirty.store(true, Ordering::Relaxed);
+        }
     }
 
+    /// Records that this profile has never had a Sync account (`SyncServer` was not started because it has no account
+    /// file), so visits need no Sync change counts until an account signs in.
+    pub fn note_no_sync_account(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.sync_status_known = true;
+    }
+
+    /// Writes the whole of `sync-ids.json` now, including visits waiting for [`Self::flush_sync_ids`].
     pub(super) fn save_sync_ids_locked(state: &super::StubState) {
         if let Some(path) = &state.sync_ids_path {
-            let _ = state.sync_ids.save(path);
+            let _writing = state.sync_ids_disk.writing.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = state.sync_ids.save(path);
+            state.sync_ids_disk.dirty.store(saved.is_err(), Ordering::Relaxed);
+        }
+    }
+
+    /// Counts a visit to or a new title of `url` for Sync, leaving the file for [`Self::flush_sync_ids`]: the file lists
+    /// every page in the history, and a visit must not wait for all of it to be written.
+    ///
+    /// Nothing is counted on a profile that has never had an account: its first sign-in uploads every page, because
+    /// none of them is on the server yet. After a sign-out visits are still counted: a page synced before is skipped
+    /// at the next sign-in unless its count says it changed.
+    pub(super) fn mark_history_visit_locked(state: &mut super::StubState, url: &str) {
+        if state.sync_status_known && state.model.sync.status == SyncAccountStatus::NotConfigured {
+            return;
+        }
+        state.sync_ids.mark_history_changed(url);
+        if state.sync_ids_path.is_some() {
+            state.sync_ids_disk.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether visits changed `sync-ids.json` since it was last written.
+    pub fn sync_ids_unsaved(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.sync_ids_path.is_some() && state.sync_ids_disk.dirty.load(Ordering::Relaxed)
+    }
+
+    /// Writes `sync-ids.json` if visits changed it since the last save, and returns once the file holds every change
+    /// made before the call, or the write failed (the changes then stay unsaved for the next call). The state is
+    /// locked only while the index is copied, so call it off the UI thread.
+    pub fn flush_sync_ids(&self) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let disk = Arc::clone(&state.sync_ids_disk);
+        // Waits for a write another thread has started, which may hold changes made before this call.
+        let _writing = disk.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = state.sync_ids_path.clone() else {
+            return;
+        };
+        if !disk.dirty.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let index = state.sync_ids.clone();
+        drop(state);
+        if index.save(&path).is_err() {
+            disk.dirty.store(true, Ordering::Relaxed);
         }
     }
 
@@ -76,6 +156,7 @@ impl StubBackend {
     pub fn feed_sync_state(&self, next: SyncState) {
         let (open_merge, open_space_delete) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.sync_status_known = true;
             let prev_merge = state.model.sync.pending_merge_warning.as_ref().map(|w| w.request_id);
             let next_merge = next.pending_merge_warning.as_ref().map(|w| w.request_id);
             let prev_del = state
@@ -1937,6 +2018,183 @@ mod tests {
         BOOKMARK_ROOT_TOOLBAR_GUID, SyncDeviceType, SyncedBookmarkItem, SyncedDeviceTabs, SyncedFormHistory,
         SyncedHistoryPlace, SyncedLogin, SyncedRemoteTab, SyncedSpace, SyncedSpacesDelta, SyncedVisit,
     };
+
+    /// How the test backend learns about the account.
+    enum Account {
+        /// `SyncServer` has not reported yet.
+        Unknown,
+        /// No account file, so `SyncServer` was not started.
+        Never,
+        /// `SyncServer` reported this status.
+        Reported(SyncAccountStatus),
+    }
+
+    /// A backend with history and `sync-ids.json` in a new folder.
+    fn backend_with_sync_ids(account: Account) -> (StubBackend, PathBuf, TabId) {
+        let dir = std::env::temp_dir().join(format!("zendia-sync-ids-{}", crate::passwords::new_guid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new();
+        backend.attach_history(Some(dir.join("history.jsonl")));
+        backend.attach_sync_ids(Some(dir.join(crate::sync::SYNC_IDS_FILE)));
+        match account {
+            Account::Unknown => {}
+            Account::Never => backend.note_no_sync_account(),
+            Account::Reported(status) => {
+                let mut sync = backend.model().sync;
+                sync.status = status;
+                sync.sync_enabled = status == SyncAccountStatus::SignedIn;
+                backend.feed_sync_state(sync);
+            }
+        }
+        let tab = backend.model().active_tab.unwrap();
+        (backend, dir, tab)
+    }
+
+    fn history_change_count(backend: &StubBackend, url: &str) -> u32 {
+        let state = backend.state.lock().unwrap();
+        let Some(guid) = state.sync_ids.history_guids.get(url) else {
+            return 0;
+        };
+        state.sync_ids.history_changes.get(guid).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn visits_are_saved_to_sync_ids_later_while_signed_in() {
+        let (backend, dir, tab) = backend_with_sync_ids(Account::Reported(SyncAccountStatus::SignedIn));
+        let path = dir.join(crate::sync::SYNC_IDS_FILE);
+
+        backend.feed_visit(tab, "https://visit.example/", Some("Visit"), false);
+        backend.feed_visit_title(tab, "https://visit.example/", "Visit, renamed");
+        assert_eq!(history_change_count(&backend, "https://visit.example/"), 2);
+        assert!(!path.exists(), "a visit must not write sync-ids.json at once");
+        assert!(backend.sync_ids_unsaved());
+
+        backend.flush_sync_ids();
+        assert!(!backend.sync_ids_unsaved());
+        let saved = SyncIdIndex::load(&path);
+        let guid = &saved.history_guids["https://visit.example/"];
+        assert_eq!(saved.history_changes[guid], 2);
+
+        // Nothing changed since: the next flush writes nothing.
+        std::fs::remove_file(&path).unwrap();
+        backend.flush_sync_ids();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn visits_are_not_counted_on_a_profile_that_never_had_an_account() {
+        let (backend, dir, tab) = backend_with_sync_ids(Account::Never);
+        backend.feed_visit(tab, "https://visit.example/", Some("Visit"), false);
+        backend.feed_visit_title(tab, "https://visit.example/", "Visit, renamed");
+        assert_eq!(history_change_count(&backend, "https://visit.example/"), 0);
+        assert!(!backend.sync_ids_unsaved());
+        backend.flush_sync_ids();
+        assert!(!dir.join(crate::sync::SYNC_IDS_FILE).exists());
+        assert_eq!(backend.model().history.len(), 1, "the visit is still in the history");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn visits_are_counted_after_signing_out() {
+        // A page synced before is skipped at the next sign-in unless its count says it changed.
+        let (backend, dir, tab) = backend_with_sync_ids(Account::Reported(SyncAccountStatus::SignedOut));
+        backend.feed_visit(tab, "https://visit.example/", Some("Visit"), false);
+        assert_eq!(history_change_count(&backend, "https://visit.example/"), 1);
+        backend.flush_sync_ids();
+        let saved = SyncIdIndex::load(&dir.join(crate::sync::SYNC_IDS_FILE));
+        assert!(saved.history_guids.contains_key("https://visit.example/"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn visits_are_counted_for_sync_before_its_state_is_known() {
+        // At startup, pages load before `SyncServer` says whether an account is signed in.
+        let (backend, dir, tab) = backend_with_sync_ids(Account::Unknown);
+        backend.feed_visit(tab, "https://visit.example/", Some("Visit"), false);
+        assert_eq!(history_change_count(&backend, "https://visit.example/"), 1);
+        backend.flush_sync_ids();
+        assert!(dir.join(crate::sync::SYNC_IDS_FILE).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn visits_before_sync_ids_is_loaded_are_kept() {
+        let dir = std::env::temp_dir().join(format!("zendia-sync-ids-{}", crate::passwords::new_guid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(crate::sync::SYNC_IDS_FILE);
+        let mut on_disk = SyncIdIndex::default();
+        on_disk.mark_history_changed("https://earlier.example/");
+        on_disk.save(&path).unwrap();
+
+        let backend = StubBackend::new();
+        backend.attach_history(Some(dir.join("history.jsonl")));
+        let tab = backend.model().active_tab.unwrap();
+        backend.feed_visit(tab, "https://visit.example/", Some("Visit"), false);
+        backend.attach_sync_ids(Some(path.clone()));
+
+        assert_eq!(history_change_count(&backend, "https://visit.example/"), 1);
+        assert_eq!(history_change_count(&backend, "https://earlier.example/"), 1);
+        assert!(backend.sync_ids_unsaved());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_full_save_also_writes_visits_waiting_for_the_flush() {
+        let (backend, dir, tab) = backend_with_sync_ids(Account::Reported(SyncAccountStatus::SignedIn));
+        let path = dir.join(crate::sync::SYNC_IDS_FILE);
+        backend.feed_visit(tab, "https://visit.example/", Some("Visit"), false);
+        {
+            let mut state = backend.state.lock().unwrap();
+            state.sync_ids.mark_bookmark_folder_changed(BOOKMARKS_TOOLBAR);
+            StubBackend::save_sync_ids_locked(&state);
+        }
+        let saved = SyncIdIndex::load(&path);
+        assert!(saved.history_guids.contains_key("https://visit.example/"));
+        assert!(!saved.bookmark_changes.is_empty());
+        assert!(!backend.sync_ids_unsaved());
+
+        std::fs::remove_file(&path).unwrap();
+        backend.flush_sync_ids();
+        assert!(!path.exists(), "the flush has nothing left to write");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overlapping_flushes_leave_the_newest_index_on_disk() {
+        let (backend, dir, tab) = backend_with_sync_ids(Account::Reported(SyncAccountStatus::SignedIn));
+        let backend = Arc::new(backend);
+        let path = dir.join(crate::sync::SYNC_IDS_FILE);
+        let done = Arc::new(AtomicBool::new(false));
+        let flushers: Vec<_> = (0..3)
+            .map(|_| {
+                let backend = Arc::clone(&backend);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        backend.flush_sync_ids();
+                    }
+                })
+            })
+            .collect();
+        for n in 0..300 {
+            backend.feed_visit(tab, &format!("https://site{n}.example/"), Some("Site"), false);
+            if n % 50 == 0 {
+                let state = backend.state.lock().unwrap();
+                StubBackend::save_sync_ids_locked(&state);
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        for flusher in flushers {
+            flusher.join().unwrap();
+        }
+        // What shutdown does: every change made before this call is on disk when it returns.
+        backend.flush_sync_ids();
+        let in_memory = backend.state.lock().unwrap().sync_ids.clone();
+        assert_eq!(SyncIdIndex::load(&path), in_memory);
+        assert_eq!(in_memory.history_guids.len(), 300);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn private_window_tabs_are_excluded_from_sync_snapshot() {
